@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#140a2e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Orbit Hop</title>
+<style>
+html,body{margin:0;height:100%;background:#0d0620;overflow:hidden;overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+body{display:flex;justify-content:center;align-items:center}
+canvas{display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(()=>{
+"use strict";
+const W=360;                       // logical width
+const cv=document.getElementById('c'), ctx=cv.getContext('2d',{alpha:false});
+let VH=640, scale=1, dpr=1;
+const Q=new URLSearchParams(location.search);
+const BOT=Q.has('bot');
+const FONT='ui-rounded,"SF Pro Rounded","Nunito","Segoe UI",system-ui,sans-serif';
+
+let dprCap=2;
+function resize(){
+  const iw=innerWidth, ih=innerHeight;
+  const cw=Math.min(iw, ih*0.62);
+  const ch=ih;
+  dpr=Math.min(window.devicePixelRatio||1, dprCap);
+  cv.style.width=cw+'px'; cv.style.height=ch+'px';
+  cv.width=Math.round(cw*dpr); cv.height=Math.round(ch*dpr);
+  scale=cv.width/W; VH=cv.height/scale;
+}
+addEventListener('resize',resize); resize();
+
+// ---------- palette ----------
+const PAL=[
+  ['#ff7a7a','#c2315f'], // coral
+  ['#ffd166','#e0892b'], // amber
+  ['#5eead4','#119a8e'], // mint
+  ['#6ec8ff','#3566d6'], // sky
+  ['#c4a1ff','#7a45d6'], // violet
+  ['#ff9ee0','#c53fa0']  // pink
+];
+const BG_TOP='#120a2b', BG_MID='#2b1558', BG_BOT='#6a2a7a';
+
+// ---------- audio ----------
+let AC=null, master=null;
+function audioInit(){
+  if(AC) return;
+  try{ AC=new (window.AudioContext||window.webkitAudioContext)(); master=AC.createGain(); master.gain.value=0.5; master.connect(AC.destination);}catch(e){}
+}
+function tone(f,d,type,vol,slide){
+  if(!AC) return;
+  const t=AC.currentTime, o=AC.createOscillator(), g=AC.createGain();
+  o.type=type||'sine'; o.frequency.setValueAtTime(f,t);
+  if(slide) o.frequency.exponentialRampToValueAtTime(Math.max(30,f*slide),t+d);
+  g.gain.setValueAtTime(vol||0.2,t); g.gain.exponentialRampToValueAtTime(0.001,t+d);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t+d+0.02);
+}
+const SCALE=[0,2,4,7,9,12,14,16,19,21,24];
+function sfxLand(n){ const s=SCALE[n%SCALE.length]+12*Math.floor(n/SCALE.length)%24; const f=392*Math.pow(2,s/12); tone(f,0.28,'triangle',0.22); tone(f*2,0.18,'sine',0.08); }
+function sfxLaunch(){ tone(300,0.14,'sine',0.14,2.2); }
+function sfxGem(){ tone(1175,0.1,'square',0.06); tone(1568,0.16,'sine',0.1); }
+function sfxDie(){ tone(220,0.5,'sawtooth',0.16,0.25); tone(90,0.5,'sine',0.25,0.5); }
+function buzz(ms){ try{ navigator.vibrate&&navigator.vibrate(ms);}catch(e){} }
+
+// ---------- state ----------
+let state='title'; // title | play | dead
+let score=0, best=+(localStorage.getItem('orbithop.best')||0), newBest=false;
+let planets=[], gems=[], parts=[], rings=[], pops=[], stars=[];
+let orb, camY, voidY, voidSpeed, shake=0, flash=0, tAll=0, deadT=0, scorePop=0, lastTopY;
+let rnd=mulberry(Date.now()&0xffffffff);
+function mulberry(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const R=(a,b)=>a+rnd()*(b-a);
+
+for(let i=0;i<70;i++) stars.push({x:rnd()*W,y:rnd()*2000,z:0.15+rnd()*0.5,r:0.5+rnd()*1.4,p:rnd()*6});
+
+function makePlanet(y,prev){
+  const lvl=Math.min(score,40);
+  const pr=Math.round(R(30,38)-lvl*0.22);       // body radius shrinks
+  let x;
+  if(prev){ const span=Math.min(210,120+lvl*3); x=prev.bx+R(-span,span); }
+  else x=W/2;
+  x=Math.max(pr+34,Math.min(W-pr-34,x));
+  const p={bx:x,x:x,y:y,pr:pr,or:pr+25,col:PAL[(planets.length+ (rnd()*3|0))%PAL.length],pulse:0,
+           amp:0,fr:0,ph:rnd()*6.28,craters:[],ring:rnd()<0.35,tilt:R(-0.5,0.5)};
+  if(score>=8 && rnd()<Math.min(0.7,0.25+lvl*0.02)){ p.amp=R(26,56); p.fr=R(0.6,1.1)+lvl*0.012; }
+  for(let i=0;i<3;i++){ const a=R(0,6.28), d=R(0.1,0.6)*pr; p.craters.push([Math.cos(a)*d,Math.sin(a)*d,R(0.1,0.22)*pr]); }
+  makeSprite(p);
+  return p;
+}
+const SS=2;
+function makeSprite(p){
+  const ext=p.pr*2.1, d=Math.ceil(ext*2*SS), c=document.createElement('canvas'); c.width=c.height=d;
+  const x=c.getContext('2d'); x.scale(SS,SS); x.translate(ext,ext);
+  const gl=x.createRadialGradient(0,0,p.pr*0.8,0,0,ext); gl.addColorStop(0,p.col[0]+'55'); gl.addColorStop(1,p.col[0]+'00');
+  x.fillStyle=gl; x.beginPath(); x.arc(0,0,ext,0,6.283); x.fill();
+  if(p.ring){ x.save(); x.rotate(p.tilt); x.scale(1,0.32); x.strokeStyle=p.col[0]+'aa'; x.lineWidth=5; x.beginPath(); x.arc(0,0,p.pr*1.5,Math.PI,0); x.stroke(); x.restore(); }
+  const bg=x.createRadialGradient(-p.pr*0.35,-p.pr*0.4,p.pr*0.1,0,0,p.pr); bg.addColorStop(0,p.col[0]); bg.addColorStop(1,p.col[1]);
+  x.fillStyle=bg; x.beginPath(); x.arc(0,0,p.pr,0,6.283); x.fill();
+  x.fillStyle='rgba(0,0,0,.14)'; for(const k of p.craters){ x.beginPath(); x.arc(k[0],k[1],k[2],0,6.283); x.fill(); }
+  x.fillStyle='rgba(255,255,255,.22)'; x.beginPath(); x.arc(-p.pr*0.35,-p.pr*0.38,p.pr*0.22,0,6.283); x.fill();
+  if(p.ring){ x.save(); x.rotate(p.tilt); x.scale(1,0.32); x.strokeStyle=p.col[0]+'dd'; x.lineWidth=5; x.beginPath(); x.arc(0,0,p.pr*1.5,0,Math.PI); x.stroke(); x.restore(); }
+  p.spr=c; p.ext=ext;
+}
+function glowSprite(col,r){ const c=document.createElement('canvas'); const d=Math.ceil(r*2*SS); c.width=c.height=d; const x=c.getContext('2d'); x.scale(SS,SS); x.translate(r,r);
+  const g=x.createRadialGradient(0,0,0,0,0,r); g.addColorStop(0,col+'cc'); g.addColorStop(0.35,col+'44'); g.addColorStop(1,col+'00'); x.fillStyle=g; x.beginPath(); x.arc(0,0,r,0,6.283); x.fill(); return c; }
+const GLOW_W=glowSprite('#ffffff',26), GLOW_Y=glowSprite('#ffd95a',22);
+function fill(){
+  while(lastTopY>camY-VH*1.2){
+    const prev=planets[planets.length-1];
+    const lvl=Math.min(score,40);
+    const gap=R(150,190)+lvl*1.6;
+    const np=makePlanet(lastTopY-gap,prev);
+    // gem off the direct line, tempting but optional
+    if(prev && rnd()<0.55){
+      const mx=(prev.bx+np.bx)/2, my=(prev.y+np.y)/2;
+      const off=(rnd()<0.5?-1:1)*R(26,44);
+      gems.push({x:Math.max(24,Math.min(W-24,mx+off)),y:my,t:rnd()*6,got:false});
+    }
+    planets.push(np); lastTopY=np.y;
+  }
+  // cull
+  while(planets.length>2 && planets[0].y>camY+VH+200 && planets[0]!==orb.on) planets.shift();
+  gems=gems.filter(g=>g.y<camY+VH+100&&!g.got);
+}
+
+function reset(keepState){
+  score=0; newBest=false; planets=[]; gems=[]; parts=[]; rings=[]; pops=[];
+  camY=0; shake=0; flash=0; scorePop=0;
+  const first=makePlanet(VH*0.72,null); first.bx=first.x=W/2; planets.push(first);
+  lastTopY=first.y;
+  orb={x:first.x,y:first.y-first.or,vx:0,vy:0,on:first,ang:-Math.PI/2,dir:1,w:2.4,state:'orbit',trail:[],r:7,squash:0,from:null,fromT:0,flyT:0,sr:first.or};
+  camY=first.y-VH*0.68;
+  voidY=camY+VH+90; voidSpeed=0;
+  fill();
+}
+
+function speedFor(){ return 205+Math.min(score,45)*3.4; } // px/s tangential
+function tap(){
+  audioInit();
+  if(state==='title'){ state='play'; reset(); launchStartGlow=1; return; }
+  if(state==='dead'){ if(deadT>0.55){ state='play'; reset(); } return; }
+  if(orb.state==='orbit'){
+    const tx=-Math.sin(orb.ang)*orb.dir, ty=Math.cos(orb.ang)*orb.dir;
+    const sp=560;
+    orb.vx=tx*sp; orb.vy=ty*sp; orb.state='fly'; orb.from=orb.on; orb.fromT=0.35; orb.flyT=0; orb.squash=1;
+    rings.push({x:orb.x,y:orb.y,r:6,a:0.9,c:'#ffffff',g:90});
+    for(let i=0;i<8;i++) parts.push({x:orb.x,y:orb.y,vx:-tx*R(40,160)+R(-60,60),vy:-ty*R(40,160)+R(-60,60),l:R(0.25,0.5),m:0.5,r:R(1.5,3),c:'#fff'});
+    sfxLaunch(); buzz(8); shake=Math.max(shake,2);
+  }
+}
+let launchStartGlow=0;
+
+function land(p){
+  orb.state='orbit'; orb.on=p;
+  const dx=orb.x-p.x, dy=orb.y-p.y; orb.ang=Math.atan2(dy,dx);
+  const cross=dx*orb.vy-dy*orb.vx; orb.dir=cross>=0?1:-1;
+  const sp=speedFor(); orb.w=sp/p.or;
+  orb.sr=Math.hypot(dx,dy);
+  p.pulse=1; orb.squash=-0.6;
+  const first=planets.indexOf(p)>0;
+  if(first && !p.scored){ p.scored=true; score++; scorePop=1; sfxLand(score);
+    if(score>best){ best=score; newBest=true; localStorage.setItem('orbithop.best',best); }
+    pops.push({x:p.x,y:p.y-p.or-14,t:0,s:'+1',c:'#fff'});
+  } else sfxLand(0);
+  rings.push({x:p.x,y:p.y,r:p.pr,a:0.9,c:p.col[0],g:140});
+  rings.push({x:p.x,y:p.y,r:p.pr,a:0.5,c:'#fff',g:200});
+  for(let i=0;i<16;i++){ const a=R(0,6.28), v=R(60,220); parts.push({x:orb.x,y:orb.y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,l:R(0.3,0.7),m:0.7,r:R(1.5,3.5),c:p.col[0]}); }
+  buzz(14); shake=Math.max(shake,3.5);
+}
+
+function die(){
+  if(state!=='play') return;
+  state='dead'; deadT=0; shake=14; flash=0.55; sfxDie(); buzz(60);
+  for(let i=0;i<34;i++){ const a=R(0,6.28), v=R(50,320); parts.push({x:orb.x,y:orb.y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,l:R(0.5,1.1),m:1.1,r:R(1.5,4),c:i%2?'#ffffff':'#ff7a9a'}); }
+  orb.state='dead';
+}
+
+// ---------- update ----------
+function update(dt){
+  tAll+=dt;
+  // planet motion
+  for(const p of planets){ if(p.amp) p.x=p.bx+Math.sin(tAll*p.fr*2+p.ph)*p.amp; p.pulse=Math.max(0,p.pulse-dt*3.2); }
+  if(state==='title'){ // attract: orb circles
+    const p=planets[0]; orb.ang+=orb.w*dt; orb.x=p.x+Math.cos(orb.ang)*p.or; orb.y=p.y+Math.sin(orb.ang)*p.or; pushTrail(); return;
+  }
+  if(state==='play'||state==='dead'){
+    if(orb.state==='orbit'){
+      const p=orb.on;
+      orb.ang+=orb.w*orb.dir*dt;
+      orb.sr+=(p.or-orb.sr)*Math.min(1,dt*14);
+      orb.x=p.x+Math.cos(orb.ang)*orb.sr; orb.y=p.y+Math.sin(orb.ang)*orb.sr;
+      if(BOT) botThink();
+    } else if(orb.state==='fly'){
+      orb.x+=orb.vx*dt; orb.y+=orb.vy*dt; orb.flyT+=dt; orb.fromT-=dt;
+      for(const p of planets){
+        if(p===orb.from && orb.fromT>0) continue;
+        const d=Math.hypot(orb.x-p.x,orb.y-p.y);
+        if(d<p.or+4){ land(p); break; }
+      }
+      for(const g of gems){ if(!g.got && Math.hypot(orb.x-g.x,orb.y-g.y)<20){ g.got=true; score++; scorePop=1; sfxGem(); buzz(6);
+        if(score>best){ best=score; newBest=true; localStorage.setItem('orbithop.best',best);} 
+        pops.push({x:g.x,y:g.y-12,t:0,s:'+1',c:'#ffe27a'}); rings.push({x:g.x,y:g.y,r:4,a:0.9,c:'#ffe27a',g:70});
+        for(let i=0;i<10;i++){ const a=R(0,6.28),v=R(40,160); parts.push({x:g.x,y:g.y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,l:R(0.3,0.6),m:0.6,r:R(1.5,3),c:'#ffe27a'}); } } }
+      if(orb.x<-30||orb.x>W+30||orb.flyT>1.6||orb.y>voidY) die();
+    }
+    if(state==='play'){
+      // camera
+      const target=Math.min(camY, orb.y-VH*0.62);
+      camY+=(target-camY)*Math.min(1,dt*5);
+      // void
+      voidSpeed = score<2?0: Math.min(95, 16+ (score-2)*2.1);
+      voidY-=voidSpeed*dt;
+      voidY=Math.min(voidY, camY+VH+60);
+      if(orb.y>voidY-4) die();
+      fill();
+    } else { deadT+=dt; }
+    pushTrail();
+  }
+  // fx
+  for(const q of parts){ q.x+=q.vx*dt; q.y+=q.vy*dt; q.vx*=0.96; q.vy*=0.96; q.l-=dt; }
+  parts=parts.filter(q=>q.l>0); if(parts.length>260) parts.splice(0,parts.length-260);
+  for(const r of rings){ r.r+=r.g*dt; r.a-=dt*1.9; } rings=rings.filter(r=>r.a>0);
+  for(const p of pops){ p.t+=dt; } pops=pops.filter(p=>p.t<0.9);
+  shake=Math.max(0,shake-dt*30); flash=Math.max(0,flash-dt*1.6); scorePop=Math.max(0,scorePop-dt*4.5);
+  orb.squash*=Math.pow(0.001,dt);
+}
+function pushTrail(){ if(orb.state==='dead') return; orb.trail.push(orb.x,orb.y); if(orb.trail.length>44) orb.trail.splice(0,2); }
+
+// bot for automated testing only (?bot)
+let botCool=0;
+function botThink(){
+  botCool-=1/60; if(botCool>0) return;
+  const cand=planets.filter(p=>p!==orb.on && p.y<orb.on.y-40).sort((a,b)=>b.y-a.y);
+  const t=cand[cand.length-1]; if(!t) return; const tt=cand[cand.length-1];
+  // pick nearest above
+  let best=null,bd=1e9; for(const p of cand){ const d=Math.hypot(p.x-orb.x,p.y-orb.y); if(d<bd){bd=d;best=p;} }
+  if(!best) return;
+  const tx=-Math.sin(orb.ang)*orb.dir, ty=Math.cos(orb.ang)*orb.dir;
+  // lead moving targets slightly
+  const tm=bd/560; const px=best.x+(best.amp?Math.cos(tAll*best.fr*2+best.ph)*best.amp*best.fr*2*tm:0);
+  const dx=px-orb.x, dy=best.y-orb.y, d=Math.hypot(dx,dy);
+  const cr=(tx*dy-ty*dx)/d, dot=(tx*dx+ty*dy)/d;
+  if(dot>0 && Math.abs(cr)*d < best.or*0.6 && (BOT&&rnd()<0.97)){ tap(); botCool=0.2; }
+}
+
+// ---------- render ----------
+function bgGrad(){
+  const g=ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0,BG_TOP); g.addColorStop(0.55,BG_MID); g.addColorStop(1,BG_BOT); return g;
+}
+let gradCache=null, gradVH=0;
+function draw(){
+  ctx.setTransform(scale,0,0,scale,0,0);
+  if(!gradCache||gradVH!==VH){ gradCache=bgGrad(); gradVH=VH; }
+  ctx.fillStyle=gradCache; ctx.fillRect(0,0,W,VH);
+  let sx=0,sy=0; if(shake>0){ sx=(rnd()-0.5)*shake; sy=(rnd()-0.5)*shake; }
+  ctx.save(); ctx.translate(sx,sy);
+  // stars parallax
+  for(const s of stars){
+    let y=((s.y-camY*s.z)%VH+VH)%VH;
+    const tw=0.55+0.45*Math.sin(tAll*1.5+s.p);
+    ctx.globalAlpha=0.35+0.5*s.z*tw; ctx.fillStyle='#fff';
+    ctx.beginPath(); ctx.arc(s.x,y,s.r,0,6.283); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  ctx.translate(0,-camY);
+  // rings fx behind
+  for(const r of rings){ ctx.globalAlpha=Math.max(0,r.a); ctx.strokeStyle=r.c; ctx.lineWidth=2.5; ctx.beginPath(); ctx.arc(r.x,r.y,r.r,0,6.283); ctx.stroke(); }
+  ctx.globalAlpha=1;
+  // gems
+  for(const g of gems){
+    const b=Math.sin(tAll*3+g.t)*2;
+    ctx.save(); ctx.translate(g.x,g.y+b); ctx.rotate(Math.PI/4+Math.sin(tAll*2+g.t)*0.2);
+    ctx.rotate(-Math.PI/4); ctx.drawImage(GLOW_Y,-22,-22,44,44); ctx.rotate(Math.PI/4); ctx.fillStyle='#ffe27a';
+    ctx.beginPath(); ctx.roundRect?ctx.roundRect(-6,-6,12,12,3):ctx.rect(-6,-6,12,12); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,.7)'; ctx.fillRect(-4,-4,4,4); ctx.restore();
+  }
+  // planets
+  for(const p of planets){
+    if(p.y<camY-100||p.y>camY+VH+100) continue;
+    const sc=1+0.16*Math.sin(p.pulse*Math.PI)*p.pulse*1.2+0.0;
+    // orbit ring (guide)
+    const active=orb.on===p&&orb.state==='orbit';
+    ctx.globalAlpha=active?0.55:0.2; ctx.strokeStyle=p.col[0]; ctx.lineWidth=1.5; ctx.setLineDash([3,6]);
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.or,0,6.283); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha=1;
+    ctx.save(); ctx.translate(p.x,p.y); ctx.scale(sc,sc); ctx.drawImage(p.spr,-p.ext,-p.ext,p.ext*2,p.ext*2);
+    ctx.restore();
+  }
+  // particles
+  for(const q of parts){ ctx.globalAlpha=Math.max(0,q.l/q.m); ctx.fillStyle=q.c; ctx.beginPath(); ctx.arc(q.x,q.y,q.r,0,6.283); ctx.fill(); }
+  ctx.globalAlpha=1;
+  // trail + orb
+  if(orb.state!=='dead'){
+    const t=orb.trail;
+    for(let i=2;i<t.length;i+=2){
+      const k=i/t.length; ctx.strokeStyle='rgba(255,255,255,'+(k*0.55)+')'; ctx.lineWidth=1+k*6; ctx.lineCap='round';
+      ctx.beginPath(); ctx.moveTo(t[i-2],t[i-1]); ctx.lineTo(t[i],t[i+1]); ctx.stroke();
+    }
+    const sq=orb.squash, rx=orb.r*(1+sq*0.35), ry=orb.r*(1-sq*0.25);
+    ctx.save(); ctx.translate(orb.x,orb.y);
+    if(orb.state==='fly') ctx.rotate(Math.atan2(orb.vy,orb.vx));
+    ctx.rotate(orb.state==='fly'?-Math.atan2(orb.vy,orb.vx):0); ctx.drawImage(GLOW_W,-26,-26,52,52); ctx.rotate(orb.state==='fly'?Math.atan2(orb.vy,orb.vx):0); ctx.fillStyle='#fff';
+    ctx.beginPath(); ctx.ellipse(0,0,rx*(orb.state==='fly'?1.25:1),ry*(orb.state==='fly'?0.9:1),0,0,6.283); ctx.fill();
+    ctx.restore();
+  }
+  // pops
+  ctx.textAlign='center'; ctx.font='800 18px '+FONT;
+  for(const p of pops){ const k=p.t/0.9; ctx.globalAlpha=1-k; ctx.fillStyle=p.c; ctx.fillText(p.s,p.x,p.y-k*30); }
+  ctx.globalAlpha=1;
+  // void
+  const vy=voidY;
+  const vg=ctx.createLinearGradient(0,vy-60,0,vy+40);
+  vg.addColorStop(0,'rgba(255,60,120,0)'); vg.addColorStop(0.5,'rgba(255,60,120,0.35)'); vg.addColorStop(1,'rgba(20,4,30,0.96)');
+  ctx.fillStyle=vg; ctx.fillRect(-20,vy-60,W+40,VH+200);
+  ctx.beginPath(); ctx.moveTo(-10,vy+VH);
+  ctx.lineTo(-10,vy);
+  for(let x=-10;x<=W+10;x+=10) ctx.lineTo(x,vy+Math.sin(x*0.05+tAll*3)*3);
+  ctx.lineTo(W+10,vy+VH); ctx.closePath(); ctx.fillStyle='#14041f'; ctx.fill();
+  ctx.strokeStyle='rgba(255,90,150,.8)'; ctx.lineWidth=2; ctx.beginPath();
+  for(let x=-10;x<=W+10;x+=10){ const y=vy+Math.sin(x*0.05+tAll*3)*3; x===-10?ctx.moveTo(x,y):ctx.lineTo(x,y); } ctx.stroke();
+  ctx.restore();
+
+  // ---------- HUD (screen space) ----------
+  if(flash>0){ ctx.fillStyle='rgba(255,70,110,'+flash*0.5+')'; ctx.fillRect(0,0,W,VH); }
+  ctx.textAlign='center';
+  if(state==='play'){
+    const s=1+scorePop*0.35;
+    ctx.save(); ctx.translate(W/2,86); ctx.scale(s,s);
+    ctx.font='900 64px '+FONT; ctx.lineWidth=6; ctx.strokeStyle='rgba(20,6,50,.55)'; ctx.strokeText(score,0,0);
+    ctx.fillStyle='#fff'; ctx.fillText(score,0,0); ctx.restore();
+    ctx.font='700 13px '+FONT; ctx.fillStyle='rgba(255,255,255,.55)'; ctx.fillText('BEST '+best,W/2,110);
+    if(score===0){ // first-launch hint, drawn as a pulsing prompt
+      ctx.globalAlpha=0.6+0.4*Math.sin(tAll*5); ctx.font='800 16px '+FONT; ctx.fillStyle='#fff';
+      ctx.fillText('TAP TO LAUNCH',W/2,VH-120); ctx.globalAlpha=1;
+    }
+  }
+  if(state==='title'){
+    ctx.fillStyle='rgba(10,3,30,.35)'; ctx.fillRect(0,0,W,VH);
+    const bob=Math.sin(tAll*2)*4;
+    ctx.save(); ctx.translate(W/2,VH*0.22+bob);
+    ctx.font='900 58px '+FONT; ctx.lineJoin='round'; ctx.lineWidth=9; ctx.strokeStyle='#2a0f5e'; ctx.strokeText('ORBIT',0,0); ctx.strokeText('HOP',0,56);
+    const tg=ctx.createLinearGradient(0,-40,0,60); tg.addColorStop(0,'#ffffff'); tg.addColorStop(1,'#ffc2f0');
+    ctx.fillStyle=tg; ctx.fillText('ORBIT',0,0); ctx.fillText('HOP',0,56); ctx.restore();
+    ctx.font='700 13.5px '+FONT; ctx.fillStyle='rgba(255,255,255,.8)'; ctx.fillText('tap to let go. land on the next planet.',W/2,VH*0.22+96);
+    ctx.globalAlpha=0.65+0.35*Math.sin(tAll*4); ctx.font='900 20px '+FONT; ctx.fillStyle='#fff';
+    ctx.fillText('TAP TO PLAY',W/2,VH-110); ctx.globalAlpha=1;
+    if(best>0){ ctx.font='700 14px '+FONT; ctx.fillStyle='rgba(255,255,255,.6)'; ctx.fillText('BEST '+best,W/2,VH-80); }
+  }
+  if(state==='dead'){
+    const k=Math.min(1,deadT/0.4), e=1-Math.pow(1-k,3);
+    ctx.fillStyle='rgba(10,3,30,'+(0.55*e)+')'; ctx.fillRect(0,0,W,VH);
+    ctx.save(); ctx.translate(W/2,VH*0.5+(1-e)*40); ctx.globalAlpha=e;
+    const pw=250,ph=210;
+    ctx.fillStyle='rgba(30,12,70,.92)'; rr(-pw/2,-ph/2,pw,ph,26); ctx.fill();
+    ctx.strokeStyle='rgba(255,255,255,.18)'; ctx.lineWidth=2; rr(-pw/2,-ph/2,pw,ph,26); ctx.stroke();
+    ctx.fillStyle='rgba(255,255,255,.6)'; ctx.font='800 14px '+FONT; ctx.fillText('LOST IN THE VOID',0,-ph/2+34);
+    ctx.fillStyle='#fff'; ctx.font='900 78px '+FONT; ctx.fillText(score,0,-6);
+    ctx.font='800 16px '+FONT;
+    if(newBest&&score>0){ ctx.fillStyle='#ffe27a'; ctx.fillText('NEW BEST!',0,26); } else { ctx.fillStyle='rgba(255,255,255,.65)'; ctx.fillText('BEST '+best,0,26); }
+    const pulse=0.7+0.3*Math.sin(tAll*5);
+    ctx.fillStyle='#ff7ab8'; rr(-90,ph/2-62,180,46,23); ctx.fill();
+    ctx.globalAlpha=e*(deadT>0.55?1:0.4); ctx.fillStyle='#fff'; ctx.font='900 18px '+FONT; ctx.fillText('ONE MORE',0,ph/2-31);
+    ctx.restore();
+  }
+}
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+
+// ---------- loop ----------
+let last=performance.now(), frames=0, fpsT=0, worst=0;
+window.__stats={get dpr(){return dpr},fps:0,worstMs:0,get score(){return score},get state(){return state},best:()=>best};
+function loop(now){
+  let dt=(now-last)/1000; last=now;
+  const ms=dt*1000; if(ms>worst) worst=ms;
+  dt=Math.min(dt,0.05);
+  if(!document.hidden){ update(dt); draw(); }
+  frames++; fpsT+=dt; if(fpsT>=1){ window.__stats.fps=frames/fpsT; window.__stats.worstMs=worst; if(state==='play'&&window.__stats.fps<46&&dprCap>1){ dprCap=Math.max(1,dprCap-0.5); resize(); } frames=0; fpsT=0; worst=0; }
+  requestAnimationFrame(loop);
+}
+reset(); state='title';
+addEventListener('pointerdown',e=>{ e.preventDefault(); tap(); },{passive:false});
+addEventListener('keydown',e=>{ if(e.code==='Space'||e.code==='ArrowUp'){ e.preventDefault(); tap(); } });
+addEventListener('contextmenu',e=>e.preventDefault());
+if(BOT){ addEventListener('load',()=>{ setTimeout(()=>tap(),300); }); }
+// auto-restart in bot mode
+if(BOT){ setInterval(()=>{ if(state==='dead'&&deadT>1.2) tap(); },300); }
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
